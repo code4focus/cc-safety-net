@@ -1,5 +1,6 @@
 import { PYTHON_INTERPRETER_PATTERN } from '@/core/rules/constants';
 import { getBasename } from '@/core/shell/tokens';
+import { type CodeLiteral, type LiteralFamily, maskStringLiterals } from './code-literals';
 import { hasLinearDangerousText, hasLinearInterpreterDanger } from './linear-danger-scanner';
 import { isDangerousRootOrHomeTarget } from './recursive-delete-targets';
 import { chargeNativeLinearPass } from './text-scanner';
@@ -526,17 +527,32 @@ export function containsDangerousCode(
   code: string,
   scanWork?: { units: number },
   standard = false,
+  interpreter?: string,
 ): boolean {
+  const family = interpreterFamily(interpreter);
+  if (family !== 'simple') {
+    const masked = maskStringLiterals(code, family, { stripJsComments: family === 'javascript' });
+    if (masked.kind === 'unmaskable') {
+      const executableCode = collapseInterpreterShellContinuations(code, scanWork);
+      return (
+        hasNativeRootOrHomeDelete(executableCode, scanWork) ||
+        interpreterCodeHasDangerousText(executableCode, scanWork)
+      );
+    }
+    const commentFreeCode = collapseInterpreterShellContinuations(masked.commentFree, scanWork);
+    if (hasNativeRootOrHomeDelete(commentFreeCode, scanWork)) return true;
+    if (!interpreterCodeHasDangerousText(commentFreeCode, scanWork)) return false;
+    const plainText = collapseInterpreterShellContinuations(masked.masked, scanWork);
+    if (interpreterCodeHasDangerousText(plainText, scanWork)) return true;
+    chargeNativeLinearPass(scanWork, plainText);
+    if (!INTERPRETER_EXEC_SINK.test(plainText)) return false;
+    return (
+      !standard || maskedExecCallReceivesDangerousLiteral(masked.masked, masked.literals, scanWork)
+    );
+  }
+
   const executableCode = collapseInterpreterShellContinuations(code, scanWork);
-  chargeNativeLinearPass(scanWork, executableCode);
-  const deletesRootOrHome = NATIVE_RECURSIVE_DELETE_OF_ROOT_OR_HOME.some((call) =>
-    Array.from(executableCode.matchAll(call)).some(
-      (match) =>
-        match.groups?.literal === undefined ||
-        isDangerousRootOrHomeTarget(match.groups.literal, true),
-    ),
-  );
-  if (deletesRootOrHome) return true;
+  if (hasNativeRootOrHomeDelete(executableCode, scanWork)) return true;
   if (!interpreterCodeHasDangerousText(executableCode, scanWork)) return false;
 
   chargeNativeLinearPass(scanWork, executableCode);
@@ -545,6 +561,117 @@ export function containsDangerousCode(
   chargeNativeLinearPass(scanWork, strippedCode);
   if (!INTERPRETER_EXEC_SINK.test(strippedCode)) return false;
   return !standard || execCallReceivesDangerousLiteral(executableCode, scanWork);
+}
+
+export function extractInterpreterShellEvalText(code: string, interpreter: string): string {
+  const family = interpreterFamily(interpreter);
+  if (family === 'simple') return code;
+  const masked = maskStringLiterals(code, family, { stripJsComments: family === 'javascript' });
+  if (masked.kind === 'unmaskable') return code;
+  const calls = findExecSinkCalls(masked.masked);
+  if (calls.some((call) => firstArgumentHasName(masked.masked, call.start))) return code;
+  const chars = masked.masked.split('');
+  for (const literal of masked.literals) {
+    if (!isLiteralInsideExecSink(masked.masked, calls, literal.start)) continue;
+    for (let index = literal.tokenStart; index < literal.tokenEnd; index++) {
+      chars[index] = code[index] ?? ' ';
+    }
+  }
+  return chars.join('');
+}
+
+export function hasInteractiveInterpreterOption(
+  command: string,
+  optionTokens: readonly string[],
+): boolean {
+  const interpreter = normalizeInterpreter(command);
+  if (interpreter !== 'python' && interpreter !== 'node') return false;
+  for (let i = 0; i < optionTokens.length; i++) {
+    const token = optionTokens[i];
+    if (!token || token === '--') return false;
+    if (interpreter === 'node' && (token === '-i' || token === '--interactive')) return true;
+    if (LONG_VALUE_FLAGS.get(interpreter)?.has(token)) {
+      i++;
+      continue;
+    }
+    if (token.startsWith('--')) continue;
+    for (let optionIndex = 1; optionIndex < token.length; optionIndex++) {
+      const option = token[optionIndex];
+      if (option === undefined) break;
+      if (
+        PROGRAM_FLAGS.get(interpreter)?.has(option) ||
+        CLUSTERED_CODE_FLAGS.get(interpreter)?.has(option)
+      ) {
+        break;
+      }
+      if (SHORT_VALUE_FLAGS.get(interpreter)?.has(option)) {
+        if (optionIndex + 1 === token.length) i++;
+        break;
+      }
+      if (option === 'i') return true;
+    }
+  }
+  return false;
+}
+
+function interpreterFamily(interpreter?: string): LiteralFamily {
+  if (!interpreter) return 'simple';
+  const normalized = normalizeInterpreter(interpreter);
+  if (normalized === 'python') return 'python';
+  return normalized === 'node' ? 'javascript' : 'simple';
+}
+
+function hasNativeRootOrHomeDelete(code: string, scanWork?: { units: number }): boolean {
+  chargeNativeLinearPass(scanWork, code);
+  return NATIVE_RECURSIVE_DELETE_OF_ROOT_OR_HOME.some((call) =>
+    Array.from(code.matchAll(call)).some(
+      (match) =>
+        match.groups?.literal === undefined ||
+        isDangerousRootOrHomeTarget(match.groups.literal, true),
+    ),
+  );
+}
+
+type ExecSinkCall = { readonly start: number; readonly end: number };
+
+function findExecSinkCalls(plain: string): ExecSinkCall[] {
+  return Array.from(plain.matchAll(/([\w$]+(?:\s*\.\s*[\w$]+)*)\s*\(/g))
+    .filter((call) => INTERPRETER_EXEC_SINK.test(call[1] ?? ''))
+    .map((call) => {
+      const start = call.index + call[0].length;
+      return { start, end: closingParenthesis(plain, start) };
+    });
+}
+
+function isLiteralInsideExecSink(
+  plain: string,
+  calls: readonly ExecSinkCall[],
+  literalStart: number,
+): boolean {
+  const followsParenlessSink = /\b(?:system|exec|spawn|popen)\s*$/.test(
+    plain.slice(0, literalStart),
+  );
+  const insideExecCall = calls.some(
+    (call) => literalStart >= call.start && literalStart < call.end,
+  );
+  return followsParenlessSink || insideExecCall;
+}
+
+function maskedExecCallReceivesDangerousLiteral(
+  plain: string,
+  literals: readonly Pick<CodeLiteral, 'start' | 'text'>[],
+  scanWork?: { units: number },
+  collapseContinuations = true,
+): boolean {
+  const calls = findExecSinkCalls(plain);
+  if (calls.some((call) => firstArgumentHasName(plain, call.start))) return true;
+  return literals.some((literal) => {
+    if (!isLiteralInsideExecSink(plain, calls, literal.start)) return false;
+    const text = collapseContinuations
+      ? collapseInterpreterShellContinuations(literal.text, scanWork)
+      : literal.text;
+    return interpreterCodeHasDangerousText(text, scanWork);
+  });
 }
 
 function execCallReceivesDangerousLiteral(code: string, scanWork?: { units: number }): boolean {
@@ -564,29 +691,7 @@ function execCallReceivesDangerousLiteral(code: string, scanWork?: { units: numb
     masked.fill(' ', index, end + delimiter.length);
     index = end + delimiter.length - 1;
   }
-  const plain = masked.join('');
-  const calls = Array.from(plain.matchAll(/([\w$]+(?:\s*\.\s*[\w$]+)*)\s*\(/g))
-    .filter((call) => INTERPRETER_EXEC_SINK.test(call[1] ?? ''))
-    .map((call) => {
-      const start = call.index + call[0].length;
-      return { start, end: closingParenthesis(plain, start) };
-    });
-  const execCallMayReceiveAnyLiteral = calls.some((call) =>
-    firstArgumentHasName(plain, call.start),
-  );
-  if (execCallMayReceiveAnyLiteral) return true;
-  return literals.some((literal) => {
-    const followsParenlessSink = /\b(?:system|exec|spawn|popen)\s*$/.test(
-      plain.slice(0, literal.start),
-    );
-    const insideExecCall = calls.some(
-      (call) => literal.start >= call.start && literal.start < call.end,
-    );
-    return (
-      (followsParenlessSink || insideExecCall) &&
-      interpreterCodeHasDangerousText(literal.text, scanWork)
-    );
-  });
+  return maskedExecCallReceivesDangerousLiteral(masked.join(''), literals, scanWork, false);
 }
 
 export function closingParenthesis(masked: string, start: number): number {

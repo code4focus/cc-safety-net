@@ -18,6 +18,12 @@ import {
 import { advanceQuoteScanState, normalizeCommandToken, parseShellArgv } from '@/core/shell/tokens';
 import type { EnvironmentContext } from '@/gate/analysis';
 import { extractAwkSystemCommands } from '@/gate/analyzer/awk';
+import {
+  type CodeLiteral,
+  type LiteralFamily,
+  type MaskedCode,
+  maskStringLiterals,
+} from '@/gate/analyzer/code-literals';
 import { closingParenthesis, firstArgumentHasName } from '@/gate/analyzer/interpreters';
 import { readPowerShellScript } from '@/gate/analyzer/powershell-wrapper';
 import {
@@ -265,9 +271,6 @@ const PATTERN_ARG_LONG = new Set([
 
 const PIPE_INPUT_PATH_MARKER = '__CC_SAFETY_NET_PIPE_INPUT__';
 const BARE_PATH_PATTERN = /[\w./~@+-]*[./~][\w./~@+-]*/g;
-const PYTHON_STRING_PREFIX = /(?:^|[^\w])([rRbBuUfF]{1,2})$/;
-const UNMASKABLE_SIMPLE_CODE = /^(?:`|%[qQwWiIxX]?[([{<|!/]|<<<?[~-]?['"]?[A-Za-z_])/;
-const SIMPLE_INTERPOLATION = /#\{|\$\{|\{\$|[$@][A-Za-z_]/;
 const SHELL_EXEC_CALL =
   /\b(?:subprocess\s*\.\s*(?:run|call|Popen|check_output|check_call|getoutput|getstatusoutput)|(?:[\w$]+\s*\.\s*)*(?:exec(?:File)?(?:Sync)?|spawn(?:File)?(?:Sync)?|system|popen|shell_exec|passthru|child_process|eval))\s*\(/g;
 const SHELL_EXEC_PREFIX = /\b(?:system|exec|spawn|popen)\s*$/;
@@ -311,31 +314,7 @@ type SecretInspectionOptions = {
   readonly strict?: boolean;
 };
 
-type LiteralFamily = 'python' | 'javascript' | 'simple' | 'opaque';
-
-type CodeLiteral = {
-  readonly start: number;
-  readonly text: string;
-  readonly tokenStart: number;
-  readonly tokenEnd: number;
-};
-
 type Identifier = { readonly name: string; readonly index: number };
-
-type LiteralScan = {
-  readonly masked: string[];
-  readonly literals: CodeLiteral[];
-  readonly comments: string[];
-};
-
-type MaskedCode =
-  | {
-      readonly kind: 'masked';
-      readonly masked: string;
-      readonly literals: readonly CodeLiteral[];
-      readonly comments: readonly string[];
-    }
-  | { readonly kind: 'unmaskable' };
 
 type PathExtractionOptions = {
   readonly skipMetadataOnlySegments?: boolean;
@@ -2065,142 +2044,6 @@ function literalFamily(command: string): LiteralFamily {
   return normalized === 'node' || normalized === 'bun' || normalized === 'deno'
     ? 'javascript'
     : 'simple';
-}
-
-const HOLE_UNREADABLE_CHARACTER: Partial<Record<LiteralFamily, string>> = {
-  python: '#',
-  javascript: '/',
-};
-
-function maskStringLiterals(code: string, family: LiteralFamily): MaskedCode {
-  if (family === 'opaque') return { kind: 'unmaskable' };
-  const scan: LiteralScan = { masked: code.split(''), literals: [], comments: [] };
-  return maskCode(code, 0, family, scan, false) === null
-    ? { kind: 'unmaskable' }
-    : {
-        kind: 'masked',
-        masked: scan.masked.join(''),
-        literals: scan.literals,
-        comments: scan.comments,
-      };
-}
-
-function maskCode(
-  code: string,
-  from: number,
-  family: LiteralFamily,
-  scan: LiteralScan,
-  insideHole: boolean,
-): number | null {
-  let openBraces = 0;
-  for (let index = from; index < code.length; index++) {
-    const char = code[index] ?? '';
-    if (insideHole && char === '}' && openBraces === 0) return index;
-    if (insideHole && char === HOLE_UNREADABLE_CHARACTER[family]) return null;
-    if (family === 'python' && char === '#') {
-      const lineEnd = code.slice(index).search(/[\r\n]/);
-      const end = lineEnd === -1 ? code.length : index + lineEnd;
-      scan.comments.push(code.slice(index, end));
-      scan.masked.fill(' ', index, end);
-      index = end - 1;
-      continue;
-    }
-    if (char === '{') openBraces++;
-    if (char === '}') openBraces--;
-    if (family === 'simple' && (char === '`' || char === '%' || char === '<')) {
-      if (UNMASKABLE_SIMPLE_CODE.test(code.slice(index))) return null;
-    }
-    const quote =
-      char === "'" || char === '"' || (family === 'javascript' && char === '`') ? char : null;
-    if (quote === null) continue;
-    if (quote === '`' && isTaggedTemplate(code, index)) return null;
-
-    const prefix = family === 'python' ? pythonStringPrefix(code, index) : '';
-    const delimiter =
-      family === 'python' && code.startsWith(quote.repeat(3), index) ? quote.repeat(3) : quote;
-    const start = index + delimiter.length;
-    const interpolated = quote === '`' || /[fF]/.test(prefix);
-    const tokenStart = index - prefix.length;
-    const end = interpolated
-      ? maskInterpolatedLiteral(code, tokenStart, start, delimiter, family, scan)
-      : findLiteralEnd(code, start, delimiter);
-    if (end === null) return null;
-    if (!interpolated) {
-      const text = code.slice(start, end);
-      if (family === 'simple' && quote === '"' && SIMPLE_INTERPOLATION.test(text)) return null;
-      scan.literals.push({ start, text, tokenStart, tokenEnd: end + delimiter.length });
-      scan.masked.fill(' ', start, end);
-    }
-    scan.masked.fill(' ', index, start);
-    scan.masked.fill(' ', end, end + delimiter.length);
-    index = end + delimiter.length - 1;
-  }
-  return insideHole ? null : code.length;
-}
-
-function maskInterpolatedLiteral(
-  code: string,
-  tokenStart: number,
-  start: number,
-  delimiter: string,
-  family: LiteralFamily,
-  scan: LiteralScan,
-): number | null {
-  const holeOpener = family === 'python' ? '{' : '${';
-  const multiline = delimiter === '`' || delimiter.length === 3;
-  let text = '';
-  for (let cursor = start; cursor < code.length; cursor++) {
-    const char = code[cursor] ?? '';
-    if (code.startsWith(delimiter, cursor)) {
-      scan.literals.push({ start, text, tokenStart, tokenEnd: cursor + delimiter.length });
-      return cursor;
-    }
-    if (!multiline && (char === '\n' || char === '\r')) return null;
-    const pythonDoubledBrace =
-      family === 'python' && (char === '{' || char === '}') && code[cursor + 1] === char;
-    if (!pythonDoubledBrace && code.startsWith(holeOpener, cursor)) {
-      const holeEnd = maskCode(code, cursor + holeOpener.length, family, scan, true);
-      if (holeEnd === null) return null;
-      text += `${holeOpener}}`;
-      scan.masked.fill(' ', cursor, cursor + holeOpener.length);
-      scan.masked[holeEnd] = ' ';
-      cursor = holeEnd;
-      continue;
-    }
-    const escapesNext = char === '\\' && !(family === 'python' && code[cursor + 1] === '{');
-    const width = escapesNext || pythonDoubledBrace ? 2 : 1;
-    text += code.slice(cursor, cursor + width);
-    scan.masked.fill(' ', cursor, cursor + width);
-    cursor += width - 1;
-  }
-  return null;
-}
-
-function pythonStringPrefix(code: string, index: number): string {
-  return PYTHON_STRING_PREFIX.exec(code.slice(Math.max(0, index - 3), index))?.[1] ?? '';
-}
-
-function findLiteralEnd(code: string, start: number, delimiter: string): number | null {
-  const multiline = delimiter.length === 3;
-  for (let cursor = start; cursor < code.length; cursor++) {
-    const char = code[cursor];
-    if (char === '\\') {
-      cursor++;
-      continue;
-    }
-    if (!multiline && (char === '\n' || char === '\r')) return null;
-    if (code.startsWith(delimiter, cursor)) return cursor;
-  }
-  return null;
-}
-
-function isTaggedTemplate(code: string, index: number): boolean {
-  for (let cursor = index - 1; cursor >= 0; cursor--) {
-    const char = code[cursor];
-    if (!char || /\s/.test(char)) continue;
-    return /[\w$\])]/.test(char);
-  }
-  return false;
 }
 
 function containsRecognizableInlineAccess(code: string): boolean {

@@ -41,6 +41,7 @@ import {
   containsDangerousCode,
   extractInterpreterCodeArg,
   extractInterpreterExecutableSources,
+  extractInterpreterShellEvalText,
   isInterpreterDisplayOnly,
   isNodeOrPythonInterpreter,
   isInterpreterSyntaxCheck,
@@ -595,55 +596,16 @@ export function analyzeSegment(
       );
     }
     if (codeArg) {
-      const paranoidInterpreterRuleEnabled = destructiveCommandRuleIsEnabled(
-        options.policy,
-        'interpreter.one-liner-paranoid',
-        !!options.paranoidInterpreters,
-      );
-      trace?.recordSegment({
-        type: 'interpreter',
-        interpreter: normalizedHead,
+      const codeResult = analyzeInterpreterCode(
+        normalizedHead,
         codeArg,
-        paranoidBlocked: paranoidInterpreterRuleEnabled,
-      });
-      if (paranoidInterpreterRuleEnabled) {
-        const match = filterDestructiveCommandMatch(
-          destructiveCommandMatch('interpreter.one-liner-paranoid', REASON_INTERPRETER_BLOCKED),
-          options.policy,
-        );
-        if (match) return blockResultFromMatch(match);
-      }
-
-      if (isInterpreterDisplayOnly(normalizedHead, codeArg)) return null;
-
-      trace?.recordSegment({
-        type: 'recurse',
-        reason: 'interpreter',
-        innerCommand: codeArg,
-        depth: depth + 1,
-      });
-      const innerReason = options.analyzeNested(codeArg, {
-        effectiveCwd: nestedEffectiveCwd,
+        nestedEffectiveCwd,
         envAssignments,
-        skipScriptFileReads: isNodeOrPythonInterpreter(normalizedHead),
-      });
-      if (innerReason && !isInterpreterShellParseNoise(innerReason, codeArg)) return innerReason;
-
-      if (containsDangerousCode(codeArg, undefined, !options.strict)) {
-        const match = filterDestructiveCommandMatch(
-          destructiveCommandMatch('interpreter.dangerous-command', REASON_INTERPRETER_DANGEROUS),
-          options.policy,
-        );
-        if (match) {
-          trace?.recordSegment({
-            type: 'dangerous-text',
-            token: codeArg,
-            matched: true,
-            reason: REASON_INTERPRETER_DANGEROUS,
-          });
-          return blockResultFromMatch(match);
-        }
-      }
+        options,
+        depth,
+        trace,
+      );
+      if (codeResult !== undefined) return codeResult;
       trace = undefined;
     }
   }
@@ -918,6 +880,69 @@ function analyzeEmbeddedSuffix(
   return null;
 }
 
+function analyzeInterpreterCode(
+  normalizedHead: string,
+  codeArg: string,
+  effectiveCwd: string | null | undefined,
+  envAssignments: ReadonlyMap<string, string>,
+  options: InternalOptions,
+  depth?: number,
+  trace?: InternalOptions['trace'],
+): AnalyzeBlockResult | null | undefined {
+  const paranoidEnabled = destructiveCommandRuleIsEnabled(
+    options.policy,
+    'interpreter.one-liner-paranoid',
+    !!options.paranoidInterpreters,
+  );
+  trace?.recordSegment({
+    type: 'interpreter',
+    interpreter: normalizedHead,
+    codeArg,
+    paranoidBlocked: paranoidEnabled,
+  });
+  if (paranoidEnabled) {
+    const paranoid = filterDestructiveCommandMatch(
+      destructiveCommandMatch('interpreter.one-liner-paranoid', REASON_INTERPRETER_BLOCKED),
+      options.policy,
+    );
+    if (paranoid) return blockResultFromMatch(paranoid);
+  }
+  if (isInterpreterDisplayOnly(normalizedHead, codeArg)) return null;
+  if (trace && depth !== undefined) {
+    trace.recordSegment({
+      type: 'recurse',
+      reason: 'interpreter',
+      innerCommand: codeArg,
+      depth: depth + 1,
+    });
+  }
+  const nestedCommand = options.strict
+    ? codeArg
+    : extractInterpreterShellEvalText(codeArg, normalizedHead);
+  const nested = options.analyzeNested(nestedCommand, {
+    effectiveCwd,
+    envAssignments,
+    skipScriptFileReads: isNodeOrPythonInterpreter(normalizedHead),
+  });
+  if (nested && !isInterpreterShellParseNoise(nested, codeArg)) return nested;
+  if (containsDangerousCode(codeArg, undefined, !options.strict, normalizedHead)) {
+    const dangerous = filterDestructiveCommandMatch(
+      destructiveCommandMatch('interpreter.dangerous-command', REASON_INTERPRETER_DANGEROUS),
+      options.policy,
+    );
+    if (dangerous) {
+      trace?.recordSegment({
+        type: 'dangerous-text',
+        token: codeArg,
+        matched: true,
+        reason: REASON_INTERPRETER_DANGEROUS,
+      });
+      return blockResultFromMatch(dangerous);
+    }
+  }
+  return undefined;
+}
+
 function analyzeStreamInterpreterChild(
   normalizedHead: string,
   codeArg: string | null | undefined,
@@ -927,36 +952,15 @@ function analyzeStreamInterpreterChild(
   child: ChildProvenance,
 ): AnalyzeBlockResult | null {
   if (!codeArg) return childDynamicSourceResult(child, options.policy);
-  if (
-    destructiveCommandRuleIsEnabled(
-      options.policy,
-      'interpreter.one-liner-paranoid',
-      !!options.paranoidInterpreters,
-    )
-  ) {
-    const paranoid = filterDestructiveCommandMatch(
-      destructiveCommandMatch('interpreter.one-liner-paranoid', REASON_INTERPRETER_BLOCKED),
-      options.policy,
-    );
-    if (paranoid) return blockResultFromMatch(paranoid);
-  }
-  if (isInterpreterDisplayOnly(normalizedHead, codeArg)) {
-    return childDynamicSourceResult(child, options.policy);
-  }
-  const nested = options.analyzeNested(codeArg, {
+  const codeResult = analyzeInterpreterCode(
+    normalizedHead,
+    codeArg,
     effectiveCwd,
     envAssignments,
-    skipScriptFileReads: isNodeOrPythonInterpreter(normalizedHead),
-  });
-  if (nested && !isInterpreterShellParseNoise(nested, codeArg)) return nested;
-  if (containsDangerousCode(codeArg, undefined, !options.strict)) {
-    const dangerous = filterDestructiveCommandMatch(
-      destructiveCommandMatch('interpreter.dangerous-command', REASON_INTERPRETER_DANGEROUS),
-      options.policy,
-    );
-    if (dangerous) return blockResultFromMatch(dangerous);
-  }
-  return childDynamicSourceResult(child, options.policy);
+    options,
+  );
+  if (codeResult === null) return childDynamicSourceResult(child, options.policy);
+  return codeResult ?? childDynamicSourceResult(child, options.policy);
 }
 
 function isInterpreterShellParseNoise(nested: AnalyzeBlockResult, codeArg: string): boolean {

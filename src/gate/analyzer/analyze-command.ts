@@ -39,6 +39,8 @@ import { analyzeDeviceRedirectionMatch } from './device';
 import { isPersistentHeredocFilePath, resolveTrackedHeredocPath } from './heredoc-files';
 import {
   containsDangerousCode,
+  hasInteractiveInterpreterOption,
+  parseInterpreterArgv,
   REASON_INTERPRETER_BLOCKED,
   REASON_INTERPRETER_DANGEROUS,
 } from './interpreters';
@@ -251,6 +253,7 @@ function analyzeProgram(
   options: InternalOptions,
   originalCwd: string | undefined,
   initialStates: readonly AnalysisState[],
+  hasPipelineOutput = false,
 ): ProgramAnalysis {
   let states = [...initialStates];
   let conditionalStates: ConditionalAnalysisStates | undefined;
@@ -336,9 +339,14 @@ function analyzeProgram(
       const successStates: AnalysisState[] = [];
       const failureStates: AnalysisState[] = [];
       for (const state of executionStates) {
-        const analysis = analyzeProgram(node.body, depth, options, originalCwd, [
-          cloneAnalysisState(state),
-        ]);
+        const analysis = analyzeProgram(
+          node.body,
+          depth,
+          options,
+          originalCwd,
+          [cloneAnalysisState(state)],
+          hasPipelineOutput || isPipelineConnector(nextConnector),
+        );
         if (analysis.result) return analysis;
         successStates.push(
           ...getSuccessfulAnalysisStates(
@@ -411,6 +419,7 @@ function analyzeProgram(
           isPipelineConnector(previousConnector),
           literalShellInput,
           remotePipelineInput,
+          hasPipelineOutput || isPipelineConnector(nextConnector),
         );
         if (result) return { result: { ...result, sourceOffset: node.span.start }, states };
         const functionBody = getCalledFunctionBody(node, analyzedState.functionDefinitions);
@@ -421,7 +430,14 @@ function analyzeProgram(
         const functionAnalysis = functionBody
           ? depth + 1 >= LIMITS.recursionDepth.cap
             ? recursionLimitAnalysis(node.displayText, options, [analyzedState])
-            : analyzeProgram(functionBody, depth + 1, options, originalCwd, [analyzedState])
+            : analyzeProgram(
+                functionBody,
+                depth + 1,
+                options,
+                originalCwd,
+                [analyzedState],
+                hasPipelineOutput || isPipelineConnector(nextConnector),
+              )
           : {
               result: null,
               states: forkForLoopStates(node, analyzedState).flatMap((loopState) =>
@@ -667,9 +683,14 @@ function analyzeNestedPrograms(
   for (const target of programs) {
     const nextStates: AnalysisState[] = [];
     for (const state of states) {
-      const analysis = analyzeProgram(target.program, target.depth, options, originalCwd, [
-        cloneAnalysisState(state),
-      ]);
+      const analysis = analyzeProgram(
+        target.program,
+        target.depth,
+        options,
+        originalCwd,
+        [cloneAnalysisState(state)],
+        true,
+      );
       if (analysis.result) return analysis;
       nextStates.push(...analysis.states);
     }
@@ -777,6 +798,7 @@ function analyzeCommandView(
   hasPipelineInput: boolean,
   literalShellInput: string | undefined,
   remotePipelineInput: boolean,
+  hasPipelineOutput: boolean,
 ): AnalyzeResult | null {
   const options = {
     ...inheritedOptions,
@@ -893,6 +915,7 @@ function analyzeCommandView(
       segmentEnvAssignments,
       literalShellInput,
       options,
+      hasPipelineOutput,
     );
     if (deferredResult) return deferredResult;
     applyShellGitContextEnvSegment(envSegment, state.shellGitContextState);
@@ -956,6 +979,7 @@ function analyzeCommandView(
     segmentEnvAssignments,
     literalShellInput,
     options,
+    hasPipelineOutput,
   );
   if (postCommandResult) return postCommandResult;
   applyShellGitContextEnvSegment(envSegment, state.shellGitContextState);
@@ -969,6 +993,7 @@ function finalizeAnalyzedCommandView(
   segmentEnvAssignments: ReadonlyMap<string, string> | undefined,
   literalShellInput: string | undefined,
   options: InternalOptions,
+  hasPipelineOutput: boolean,
 ): AnalyzeResult | null {
   const heredocResult = analyzeUnsupportedHeredoc(
     commandView,
@@ -976,6 +1001,7 @@ function finalizeAnalyzedCommandView(
     state,
     segmentEnvAssignments ?? new Map(),
     options,
+    hasPipelineOutput,
   );
   if (heredocResult) return heredocResult;
 
@@ -1473,6 +1499,7 @@ function analyzeUnsupportedHeredoc(
   state: AnalysisState,
   envAssignments: ReadonlyMap<string, string>,
   options: InternalOptions,
+  hasPipelineOutput: boolean,
 ): AnalyzeResult | null {
   if (!reason) return null;
   const heredocs = commandView.redirections.filter(
@@ -1482,6 +1509,18 @@ function analyzeUnsupportedHeredoc(
     redirection.heredoc ? [redirection.heredoc.body] : [],
   );
   if (isInertShellHeredoc(commandView, heredocs, state, envAssignments, options)) return null;
+  if (
+    isInertInterpreterScriptHeredoc(
+      commandView,
+      heredocs,
+      state,
+      envAssignments,
+      options,
+      hasPipelineOutput,
+    )
+  ) {
+    return null;
+  }
   const interpreterMatch = analyzeInterpreterHeredocMatch(commandView, heredocs, options);
   if (interpreterMatch !== undefined) {
     return interpreterMatch
@@ -1500,23 +1539,86 @@ function analyzeUnsupportedHeredoc(
   return result ? { ...result, segment: commandView.displayText } : null;
 }
 
+function peelUvRunWords(words: readonly CommandWord[]): readonly CommandWord[] {
+  return isBareCommandWord(words[0], 'uv') && isBareCommandWord(words[1], 'run')
+    ? words.slice(2)
+    : words;
+}
+
+function getSingleLiteralStdinHeredoc(
+  heredocs: readonly CommandRedirection[],
+): CommandRedirection | undefined {
+  const heredoc = heredocs.length === 1 ? heredocs[0] : undefined;
+  return heredoc?.heredoc &&
+    isLiteralHeredoc(heredoc.heredoc) &&
+    (heredoc.fd === undefined || heredoc.fd === 0)
+    ? heredoc
+    : undefined;
+}
+
+function isSingleLiteralStdinHeredoc(
+  commandView: CommandView,
+  heredocs: readonly CommandRedirection[],
+): boolean {
+  const heredoc = getSingleLiteralStdinHeredoc(heredocs);
+  if (!heredoc) return false;
+  if (
+    commandView.redirections.some(
+      (redirection) =>
+        redirection !== heredoc &&
+        (['<', '<<', '<<-', '<<<', '<&', '<>'].includes(redirection.operator) ||
+          hasOutputProcessSubstitution(redirection.target)),
+    )
+  ) {
+    return false;
+  }
+  return !commandView.words.some(hasOutputProcessSubstitution);
+}
+
+function isInertInterpreterScriptHeredoc(
+  commandView: CommandView,
+  heredocs: readonly CommandRedirection[],
+  state: AnalysisState,
+  envAssignments: ReadonlyMap<string, string>,
+  options: InternalOptions,
+  hasPipelineOutput: boolean,
+): boolean {
+  if (options.strict || hasPipelineOutput) return false;
+  if (!isSingleLiteralStdinHeredoc(commandView, heredocs)) return false;
+
+  const stripped = stripWrapperWords(
+    commandView.words,
+    options.environment,
+    state.effectiveCwd,
+    envAssignments,
+  );
+  if ((stripped.envSplitValues?.length ?? 0) > 0) return false;
+  const words = peelUvRunWords(stripped.words);
+  const head = words[0];
+  if (head?.provenance !== 'literal' || !isInterpreterCommand(head.text)) return false;
+
+  const tokens = words.map(analysisWordText);
+  const parsed = parseInterpreterArgv(tokens);
+  if (parsed.code !== null || parsed.sources.length === 0) return false;
+
+  const firstSourceIndex = parsed.sources[0]?.tokenIndex ?? tokens.length;
+  if (hasInteractiveInterpreterOption(head.text, tokens.slice(1, firstSourceIndex))) return false;
+  return parsed.sources.every(
+    (source) =>
+      source.kind !== 'inline-code' &&
+      source.value !== '-' &&
+      words[source.tokenIndex]?.provenance === 'literal',
+  );
+}
+
 function analyzeInterpreterHeredocMatch(
   commandView: CommandView,
   heredocs: readonly CommandRedirection[],
   options: InternalOptions,
 ): DestructiveCommandRuleMatch | null | undefined {
-  const heredoc = heredocs.length === 1 ? heredocs[0] : undefined;
-  if (
-    !heredoc?.heredoc ||
-    !isLiteralHeredoc(heredoc.heredoc) ||
-    (heredoc.fd !== undefined && heredoc.fd !== 0)
-  ) {
-    return undefined;
-  }
-  const words =
-    isBareCommandWord(commandView.words[0], 'uv') && isBareCommandWord(commandView.words[1], 'run')
-      ? commandView.words.slice(2)
-      : commandView.words;
+  const heredoc = getSingleLiteralStdinHeredoc(heredocs);
+  if (!heredoc?.heredoc) return undefined;
+  const words = peelUvRunWords(commandView.words);
   const head = words[0];
   if (head?.provenance !== 'literal' || !isInterpreterCommand(head.text)) return undefined;
   const stdinMarker = words.findIndex((word) => isBareCommandWord(word, '-'));
@@ -1544,7 +1646,7 @@ function analyzeInterpreterHeredocMatch(
     );
     if (filteredParanoidMatch) return filteredParanoidMatch;
   }
-  if (!containsDangerousCode(body, undefined, !options.strict)) return null;
+  if (!containsDangerousCode(body, undefined, !options.strict, head.text)) return null;
   const match = filterDestructiveCommandMatch(
     destructiveCommandMatch('interpreter.dangerous-command', REASON_INTERPRETER_DANGEROUS),
     options.policy,
@@ -1566,14 +1668,8 @@ function isInertShellHeredoc(
   envAssignments: ReadonlyMap<string, string>,
   options: InternalOptions,
 ): boolean {
-  const heredoc = heredocs.length === 1 ? heredocs[0] : undefined;
-  if (
-    !heredoc?.heredoc ||
-    !isLiteralHeredoc(heredoc.heredoc) ||
-    (heredoc.fd !== undefined && heredoc.fd !== 0)
-  ) {
-    return false;
-  }
+  const heredoc = getSingleLiteralStdinHeredoc(heredocs);
+  if (!heredoc?.heredoc) return false;
 
   const stripped = stripWrapperWords(
     commandView.words,

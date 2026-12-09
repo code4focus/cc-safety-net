@@ -5,7 +5,9 @@ import {
   containsDangerousCode,
   extractInterpreterCodeArg,
   extractInterpreterExecutableSources,
+  extractInterpreterShellEvalText,
   getInterpreterExecutableSourceSelectors,
+  hasInteractiveInterpreterOption,
   isInterpreterDisplayOnly,
   parseInterpreterArgv,
   REASON_INTERPRETER_BLOCKED,
@@ -272,5 +274,50 @@ describe('dangerous interpreter code', () => {
     expect(containsDangerousCode(code, work)).toBeTrue();
     expect(work.units).toBeGreaterThanOrEqual(code.length);
     expect(containsDangerousCode(code)).toBeTrue();
+  });
+
+  test('python and node code scanning handles comments, interpolations and shell eval extraction', () => {
+    const pythonRows: readonly { readonly code: string; readonly dangerous: boolean }[] = [
+      { code: '# example: rm -rf /\nprint(1)', dangerous: false },
+      { code: '# don\'t warn\nopen("a.md", "w").write("rm -rf /")', dangerous: false },
+      { code: 'open("a.md", "w").write("""`rm -rf /`""")', dangerous: false },
+      { code: '# don\'t A\nos.system("rm -rf /")\n# don\'t B', dangerous: true },
+      { code: '# comment \\\nos.system("rm -rf /")', dangerous: true },
+      { code: 's = f"{os.system(\'rm -rf /\')}"', dangerous: true },
+      { code: 'os.system("rm \\\r\n-rf /tmp/x")', dangerous: true },
+    ];
+    for (const row of pythonRows) {
+      expect(containsDangerousCode(row.code, undefined, true, 'python3'), row.code).toBe(
+        row.dangerous,
+      );
+    }
+
+    const nodeRows: readonly { readonly code: string; readonly dangerous: boolean }[] = [
+      { code: '// rm -rf /\nconsole.log(`rm -rf /`)', dangerous: false },
+      { code: '/* don\'t */\nrequire("fs").writeFileSync("a.md", `rm -rf /`)', dangerous: false },
+      { code: 'const s = `${require("child_process").execSync("rm -rf /")}`', dangerous: true },
+      { code: 'sh`rm -rf /`', dangerous: true },
+    ];
+    for (const row of nodeRows) {
+      expect(containsDangerousCode(row.code, undefined, true, 'node'), row.code).toBe(
+        row.dangerous,
+      );
+    }
+
+    expect(
+      extractInterpreterShellEvalText(
+        'open("a.md", "w").write("""```bash\nrm -rf /\n```""")',
+        'python3',
+      ),
+    ).not.toContain('rm -rf');
+    expect(
+      extractInterpreterShellEvalText('import os; os.system("echo `git clean -fdx`")', 'python3'),
+    ).toContain('git clean -fdx');
+
+    expect(hasInteractiveInterpreterOption('python3', ['-i'])).toBeTrue();
+    expect(hasInteractiveInterpreterOption('python3', ['-ui'])).toBeTrue();
+    expect(hasInteractiveInterpreterOption('python3', ['-W', 'ignore'])).toBeFalse();
+    expect(hasInteractiveInterpreterOption('node', ['--interactive'])).toBeTrue();
+    expect(hasInteractiveInterpreterOption('node', ['-e', '1'])).toBeFalse();
   });
 });
